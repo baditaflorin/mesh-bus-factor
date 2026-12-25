@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import * as Y from "yjs";
+import { useEffect, useMemo, useState } from "react";
 import { createRoomSync, type RoomSync } from "../sync/yjsRoom";
 import { maybeFetchTurnCredentials } from "../sync/iceConfig";
+import { topicList } from "./topics";
 
 type Coverage = { knows: string[]; wantsToLearn: string[] };
 
@@ -10,24 +10,11 @@ type Props = {
   peerId: string;
 };
 
-const DEFAULT_TOPICS = [
-  "auth",
-  "billing",
-  "deploy",
-  "search",
-  "on-call",
-  "frontend build",
-  "database migrations",
-  "observability",
-];
-
 export function BusFactor({ roomId, peerId }: Props) {
   const [armed, setArmed] = useState(false);
   const [topics, setTopics] = useState<string[]>([]);
   const [coverage, setCoverage] = useState<Map<string, Coverage>>(new Map());
-  const [knows, setKnows] = useState<Set<string>>(new Set());
-  const [wants, setWants] = useState<Set<string>>(new Set());
-  const [peers, setPeers] = useState(0);
+  const [phones, setPhones] = useState(1);
   const [copied, setCopied] = useState(false);
 
   const room = useMemo<RoomSync | null>(() => {
@@ -46,116 +33,80 @@ export function BusFactor({ roomId, peerId }: Props) {
     };
   }, [room]);
 
-  const topicsArrayRef = useRef<Y.Array<string> | null>(null);
-  const coverageMapRef = useRef<Y.Map<Coverage> | null>(null);
+  const shared = useMemo(
+    () =>
+      room && {
+        doc: room.doc,
+        added: room.doc.getArray<string>("topics"),
+        removed: room.doc.getMap<boolean>("removedTopics"),
+        coverage: room.doc.getMap<Coverage>("coverage"),
+      },
+    [room],
+  );
 
   useEffect(() => {
-    if (!room) return;
-    const doc = room.doc;
-    const yTopics = doc.getArray<string>("topics");
-    const yCoverage = doc.getMap<Coverage>("coverage");
-    topicsArrayRef.current = yTopics;
-    coverageMapRef.current = yCoverage;
+    if (!room || !shared) return;
+    const { added, removed, coverage: yCoverage } = shared;
 
-    // Seed defaults if room is empty (only one peer should win, but multiple seeds are idempotent
-    // for a brand-new room; Yjs will reconcile).
-    doc.transact(() => {
-      if (yTopics.length === 0) {
-        yTopics.push([...DEFAULT_TOPICS]);
-      }
-    });
-
-    const refreshTopics = () => setTopics(yTopics.toArray());
-    const refreshCoverage = () => {
-      const next = new Map<string, Coverage>();
-      yCoverage.forEach((v, k) => next.set(k, v));
-      setCoverage(next);
-    };
+    const refreshTopics = () => setTopics(topicList(added.toArray(), (t) => removed.has(t)));
+    const refreshCoverage = () => setCoverage(new Map(yCoverage.entries()));
     refreshTopics();
     refreshCoverage();
-    yTopics.observe(refreshTopics);
+    added.observe(refreshTopics);
+    removed.observe(refreshTopics);
     yCoverage.observe(refreshCoverage);
 
-    const own = yCoverage.get(peerId);
-    if (own) {
-      setKnows(new Set(own.knows));
-      setWants(new Set(own.wantsToLearn));
-    }
-
     const awareness = room.provider?.awareness;
-    const updatePeerCount = () => {
-      setPeers(awareness ? awareness.getStates().size : 1);
-    };
-    awareness?.on("change", updatePeerCount);
-    updatePeerCount();
+    const countPhones = () => setPhones(awareness ? awareness.getStates().size : 1);
+    awareness?.on("change", countPhones);
+    countPhones();
 
     return () => {
-      yTopics.unobserve(refreshTopics);
+      added.unobserve(refreshTopics);
+      removed.unobserve(refreshTopics);
       yCoverage.unobserve(refreshCoverage);
-      awareness?.off("change", updatePeerCount);
+      awareness?.off("change", countPhones);
     };
-  }, [room, peerId]);
+  }, [room, shared]);
 
-  function persistCoverage(nextKnows: Set<string>, nextWants: Set<string>) {
-    const yCoverage = coverageMapRef.current;
-    if (!yCoverage) return;
-    yCoverage.set(peerId, {
-      knows: Array.from(nextKnows),
-      wantsToLearn: Array.from(nextWants),
-    });
-  }
+  // This phone's own ticks are read from the room too, so they always agree with the counts.
+  const mine = coverage.get(peerId);
+  const knows = new Set(mine?.knows);
+  const wants = new Set(mine?.wantsToLearn);
 
-  function toggleKnow(topic: string) {
-    setKnows((prev) => {
-      const next = new Set(prev);
-      if (next.has(topic)) next.delete(topic);
-      else next.add(topic);
-      persistCoverage(next, wants);
-      return next;
-    });
-  }
-  function toggleWant(topic: string) {
-    setWants((prev) => {
-      const next = new Set(prev);
-      if (next.has(topic)) next.delete(topic);
-      else next.add(topic);
-      persistCoverage(knows, next);
-      return next;
-    });
+  function toggle(field: keyof Coverage, topic: string) {
+    if (!shared) return;
+    const now = shared.coverage.get(peerId) ?? { knows: [], wantsToLearn: [] };
+    const next = now[field].includes(topic)
+      ? now[field].filter((t) => t !== topic)
+      : [...now[field], topic];
+    shared.coverage.set(peerId, { ...now, [field]: next });
   }
 
   function addTopic(raw: string) {
-    const yTopics = topicsArrayRef.current;
-    if (!yTopics) return;
     const t = raw.trim();
-    if (!t) return;
-    if (yTopics.toArray().includes(t)) return;
-    yTopics.push([t]);
+    if (!shared || !t || topics.includes(t)) return;
+    shared.doc.transact(() => {
+      shared.removed.delete(t);
+      shared.added.push([t]);
+    });
   }
   function removeTopic(topic: string) {
-    const yTopics = topicsArrayRef.current;
-    const yCoverage = coverageMapRef.current;
-    if (!yTopics || !yCoverage) return;
-    const arr = yTopics.toArray();
-    const idx = arr.indexOf(topic);
-    if (idx >= 0) yTopics.delete(idx, 1);
-    yCoverage.forEach((v, k) => {
-      if (v.knows.includes(topic) || v.wantsToLearn.includes(topic)) {
-        yCoverage.set(k, {
-          knows: v.knows.filter((x) => x !== topic),
-          wantsToLearn: v.wantsToLearn.filter((x) => x !== topic),
-        });
-      }
+    if (!shared) return;
+    shared.doc.transact(() => {
+      shared.removed.set(topic, true);
+      shared.coverage.forEach((v, k) => {
+        if (v.knows.includes(topic) || v.wantsToLearn.includes(topic)) {
+          shared.coverage.set(k, {
+            knows: v.knows.filter((x) => x !== topic),
+            wantsToLearn: v.wantsToLearn.filter((x) => x !== topic),
+          });
+        }
+      });
     });
   }
   function clearCoverage() {
-    const yCoverage = coverageMapRef.current;
-    if (!yCoverage) return;
-    yCoverage.doc?.transact(() => {
-      yCoverage.clear();
-    });
-    setKnows(new Set());
-    setWants(new Set());
+    shared?.coverage.clear();
   }
 
   // Aggregates
@@ -185,7 +136,7 @@ export function BusFactor({ roomId, peerId }: Props) {
     const lines = [
       `# Bus factor — room \`${roomId}\``,
       "",
-      `Snapshot taken with ${coverage.size} respondents.`,
+      `Snapshot taken with ${count(coverage.size, "response")}.`,
       "",
       "| Topic | Can carry | Want to learn |",
       "|---|---|---|",
@@ -205,9 +156,9 @@ export function BusFactor({ roomId, peerId }: Props) {
       <div className="busfactor-arm">
         <h1>mesh-bus-factor</h1>
         <p>
-          A 2-hour team exercise. Privately tick which systems you could carry alone. The room sees
-          only the aggregate — never who ticked what. The lowest bar is your team's bus-factor 1
-          risk.
+          A 2-hour team exercise. Tick which systems you could carry alone. The page shows the room
+          only the counts, never who ticked what. The shortest bars are at the top. A red bar means
+          that only one person, or nobody, can do it.
         </p>
         <button type="button" className="busfactor-arm-button" onClick={() => setArmed(true)}>
           Connect
@@ -222,18 +173,16 @@ export function BusFactor({ roomId, peerId }: Props) {
   return (
     <div className="busfactor-stage">
       <div className="busfactor-hud">
-        <span>
-          {peers} {peers === 1 ? "peer" : "peers"}
-        </span>
+        <span>{count(phones, "phone")}</span>
         <span>·</span>
-        <span>{coverage.size} responses</span>
+        <span>{count(coverage.size, "response")}</span>
         <span>·</span>
-        <span>{topics.length} topics</span>
+        <span>{count(topics.length, "topic")}</span>
       </div>
 
       <section className="busfactor-chart" aria-label="coverage chart">
         {aggregates.length === 0 ? (
-          <p className="busfactor-empty">No topics yet — add some in Settings.</p>
+          <p className="busfactor-empty">No topics yet. Add some below.</p>
         ) : (
           aggregates.map((row) => {
             const atRisk = row.knows <= 1;
@@ -266,7 +215,10 @@ export function BusFactor({ roomId, peerId }: Props) {
 
       <section className="busfactor-self">
         <h2>Your private ticks</h2>
-        <p className="busfactor-self-help">Only counts leave your device. Names never do.</p>
+        <p className="busfactor-self-help">
+          The other phones receive your ticks under a random number, without a name. The page shows
+          only the counts.
+        </p>
         {topics.map((t) => {
           const k = knows.has(t);
           const w = wants.has(t);
@@ -277,7 +229,7 @@ export function BusFactor({ roomId, peerId }: Props) {
                 <input
                   type="checkbox"
                   checked={k}
-                  onChange={() => toggleKnow(t)}
+                  onChange={() => toggle("knows", t)}
                   aria-label={`I can carry ${t}`}
                 />
                 <span>can carry</span>
@@ -288,7 +240,7 @@ export function BusFactor({ roomId, peerId }: Props) {
                 <input
                   type="checkbox"
                   checked={w}
-                  onChange={() => toggleWant(t)}
+                  onChange={() => toggle("wantsToLearn", t)}
                   aria-label={`I want to learn ${t}`}
                 />
                 <span>want to learn</span>
@@ -322,6 +274,10 @@ export function BusFactor({ roomId, peerId }: Props) {
       </section>
     </div>
   );
+}
+
+function count(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
 }
 
 function AddTopicInline({ onAdd }: { onAdd: (t: string) => void }) {

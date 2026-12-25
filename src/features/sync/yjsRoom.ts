@@ -27,6 +27,9 @@ export function createRoomSync(roomId: string): RoomSync {
     console.error("[sync] WebrtcProvider failed:", err);
   }
 
+  // The others ignore the very first sign of life of a phone and would count it only 15 seconds later.
+  provider?.awareness.setLocalStateField("here", true);
+
   const peerId =
     (
       provider as unknown as { awareness?: { clientID: number } } | null
